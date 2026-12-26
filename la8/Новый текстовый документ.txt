@@ -1,0 +1,151 @@
+./proc1 10 5 & ./proc2 10 5
+
+#include <iostream>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <semaphore.h>
+
+const char* SHM_NAME  = "/my_posix_shm";
+const char* SEM1_NAME = "/sem_turn_1";
+const char* SEM2_NAME = "/sem_turn_2";
+
+int main(int argc, char* argv[]) {
+    if (argc != 3) {
+        std::cerr << "Использование: " << argv[0] << " <начальное_число> <кол-во_инкрементов>\n";
+        return 1;
+    }
+
+    long long init_val = std::atoll(argv[1]);
+    int steps = std::atoi(argv[2]);
+
+    if (steps <= 0) {
+        std::cerr << "Количество инкрементов должно быть > 0\n";
+        return 1;
+    }
+
+    // Очистка старых объектов на случай аварийного завершения предыдущего запуска
+    shm_unlink(SHM_NAME);
+    sem_unlink(SEM1_NAME);
+    sem_unlink(SEM2_NAME);
+
+    // 1. Создание и настройка размера разделяемой памяти POSIX
+    int shm_fd = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0666);
+    if (shm_fd == -1) { perror("shm_open"); return 1; }
+
+    if (ftruncate(shm_fd, sizeof(long long)) == -1) { perror("ftruncate"); return 1; }
+
+    // Отображение памяти в адресное пространство процесса
+    long long* shared_num = static_cast<long long*>(
+        mmap(nullptr, sizeof(long long), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0)
+    );
+    if (shared_num == MAP_FAILED) { perror("mmap"); return 1; }
+
+    // Запись начального значения
+    *shared_num = init_val;
+
+    // 2. Создание именованных семафоров POSIX
+    // sem1 = 1 (первой ходит proc1), sem2 = 0 (proc2 ждет)
+    sem_t* sem1 = sem_open(SEM1_NAME, O_CREAT, 0666, 1);
+    sem_t* sem2 = sem_open(SEM2_NAME, O_CREAT, 0666, 0);
+    if (sem1 == SEM_FAILED || sem2 == SEM_FAILED) { perror("sem_open"); return 1; }
+
+    // 3. Основной цикл инкремента
+    for (int i = 0; i < steps; ++i) {
+        sem_wait(sem1); // Ждем своего хода
+
+        long long expected = *shared_num + 1;
+        (*shared_num)++;
+        long long actual = *shared_num;
+
+        std::cout << "[Proc 1] ожидалось: " << expected << "; получено " << actual << "\n";
+
+        sem_post(sem2); // Передаем ход второй программе
+    }
+
+    // Ждем, пока proc2 закончит последний шаг, чтобы безопасно удалить ресурсы
+    sem_wait(sem1);
+
+    // 4. Освобождение и удаление ресурсов POSIX
+    munmap(shared_num, sizeof(long long));
+    close(shm_fd);
+    shm_unlink(SHM_NAME);
+
+    sem_close(sem1);
+    sem_close(sem2);
+    sem_unlink(SEM1_NAME);
+    sem_unlink(SEM2_NAME);
+
+    return 0;
+}
+
+
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include <iostream>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <semaphore.h>
+
+const char* SHM_NAME  = "/my_posix_shm";
+const char* SEM1_NAME = "/sem_turn_1";
+const char* SEM2_NAME = "/sem_turn_2";
+
+int main(int argc, char* argv[]) {
+    if (argc != 3) {
+        std::cerr << "Использование: " << argv[0] << " <начальное_число> <кол-во_инкрементов>\n";
+        return 1;
+    }
+
+    // Первый аргумент (начальное число) принимает proc1, но формат параметров сохраняем единым
+    int steps = std::atoi(argv[2]);
+
+    if (steps <= 0) {
+        std::cerr << "Количество инкрементов должно быть > 0\n";
+        return 1;
+    }
+
+    // 1. Открытие существующей разделяемой памяти POSIX
+    int shm_fd = shm_open(SHM_NAME, O_RDWR, 0666);
+    if (shm_fd == -1) {
+        perror("shm_open (сначала запустите proc1)");
+        return 1;
+    }
+
+    long long* shared_num = static_cast<long long*>(
+        mmap(nullptr, sizeof(long long), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0)
+    );
+    if (shared_num == MAP_FAILED) { perror("mmap"); return 1; }
+
+    // 2. Подключение к существующим семафорам POSIX
+    sem_t* sem1 = sem_open(SEM1_NAME, 0);
+    sem_t* sem2 = sem_open(SEM2_NAME, 0);
+    if (sem1 == SEM_FAILED || sem2 == SEM_FAILED) { perror("sem_open"); return 1; }
+
+    // 3. Основной цикл инкремента
+    for (int i = 0; i < steps; ++i) {
+        sem_wait(sem2); // Ждем сигнала от proc1
+
+        long long expected = *shared_num + 1;
+        (*shared_num)++;
+        long long actual = *shared_num;
+
+        std::cout << "[Proc 2] ожидалось: " << expected << "; получено " << actual << "\n";
+
+        sem_post(sem1); // Возвращаем ход proc1 (на последнем шаге разрешает proc1 удалить объекты)
+    }
+
+    // 4. Закрытие дескрипторов в текущем процессе
+    munmap(shared_num, sizeof(long long));
+    close(shm_fd);
+    sem_close(sem1);
+    sem_close(sem2);
+
+    return 0;
+}
